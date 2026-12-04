@@ -1,128 +1,63 @@
-# aisl-s2t 0.1.0a8
+# aisl-s2t 0.1.0a9 — pinned REST consumer
 
-Consumer-owned deterministic S2T application over one exact immutable AISL revision.
-
-`aisl-s2t` lives in the separate `aisl-application` repository. It is not part of
-AISL Core/KLC and does not write consumer policy back into AISL knowledge.
-
-## Boundary
-
-```text
-repository
-   ↓
-knowledge-control-plane
-   --knowledge-profile sql-source-inventory-v1
-   ↓
-AISL publication bundle
-   ↓
-aisl-server / Knowledge API
-   ↓
-(system_id, revision_id)
-   ↓
-aisl-sdk + sql-analysis/v1
-   ↓
-aisl-s2t
-   ↓
-S2T.csv + deterministic audit
-```
-
-The application does not import Core, Runner or KLC, does not read AISL storage,
-and does not read repository source. The public Python `aisl-sdk` is the only AISL
-transport/integration dependency.
-
-## Product CLI
-
-The base call supplies only the system, exact revision and output CSV path:
+External deterministic application; no SDK, Framework imports, database, SQL parser,
+LLM, source checkout or Knowledge Base writes. It consumes only published Datamart Processing
+Table pages for an explicitly selected system/revision/table. No revision auto-selection.
 
 ```bash
-aisl-s2t build \
-  --system-id <system-id> \
-  --revision-id <revision-id> \
-  --output s2t.csv
+python -m pip install .
 ```
-
-Environment selection belongs to Producer. `aisl-s2t` never chooses a stand,
-loads an environment policy, or rewrites source-relation templates. A revision built
-for S2T must already contain the concrete source identities that Producer could prove
-for its selected environment. Unresolved producer templates remain explicit typed gaps.
-
-The audit sidecar is written automatically next to the CSV as `s2t.audit.json`.
-There are no public `--mappings`, `--mapping-gaps`, `--target-fields`,
-`--environment-resolution` or `--column-usage-contexts` inputs. Those facts belong
-to the published AISL revision, not to the S2T caller.
-
-Infrastructure settings are environment variables rather than business arguments:
 
 ```bash
-export AISL_BASE_URL=http://127.0.0.1:8080
-export AISL_TIMEOUT_SECONDS=30
+aisl-s2t build --base-url http://127.0.0.1:8080 \
+  --system-id SYSTEM --revision-id REVISION --table-id TABLE \
+  --depth terminal --output s2t.json
 ```
 
-## Required AISL revision
+Optional `--attribute-id` (repeatable), `--page-size` (1–100), `--timeout`.
+`AISL_BASE_URL` and `AISL_API_TOKEN` can be set in the environment. The URL is the
+server origin (or deployment prefix), not the full Knowledge API path.
 
-A revision intended for S2T is normally produced with:
+Canonical output `aisl-s2t/v3` preserves revision and exact target identities,
+observations and supporting IDs, SQL branch/role/identity and evidence, direct/local/physical/continued
+facts, expressions, gaps and parameters, and linked workflow context. Shared processing
+collections, including gap-code links, are stored once with exact per-attribute references.
+Table processing and each linked workflow SQL context reference the same report-level
+`processing.file_contexts` and `processing.parameters` collections through ordered
+`file_contexts_refs` and `parameters_refs` lists. Each shared file context also uses
+`parameters_refs` instead of inline parameters. Resolve IDs by `file_context_id` and
+`sql_placeholder_binding_resolution_id` respectively, preserving list order and occurrences.
+A conflicting payload for one identity is an explicit error. The report-level pool may
+contain evidence referenced by the table or workflow but not by a selected attribute.
+JSON uses compact deterministic serialization; the mapping and diagnostic content is unchanged. Source-span descriptors
+remain but their raw `text` bodies are omitted. Enrichment is not used. No unknown source is
+substituted with the target field name. Literal projections remain explicit even when the
+published origin has an unresolved status. `direct` uses published direct edges and explicit
+projection input references; a workflow-local recursive result is not claimed to be a direct edge.
+`terminal` preserves origin and lineage observations distinctly; it does not claim their
+semantic equivalence. Terminal lexical usage roles are preserved only from an exact published
+usage ID, relation ID and column match. A projection usage is not proof of contribution to the
+value. If a depth has no observations, report that explicitly, not absence of a source.
+The original 26-column CSV layout is a presentation of the canonical JSON. A row audit
+maps every visible row back to its exact attribute and mapping, including status, roles,
+gap and join IDs. CSV cells with spreadsheet-formula prefixes are escaped; exact values
+remain in JSON. Unknown fields are blank. Markdown displays status, source role and gaps.
+All formats preserve target-only rows and do not collapse distinct evidence into one row.
+The presentation audit, Markdown and Excel Info sheet explicitly expose table-level gaps
+and the published/selected attribute counts, even when there are no mapping rows.
+The historical CSV layout remains unchanged.
 
 ```bash
-knowledge-control-plane run \
-  --knowledge-profile sql-source-inventory-v1 \
-  --repository /path/to/repository \
-  --system-id <system-id>
+aisl-s2t render --input s2t.json --format csv --output s2t.csv
+aisl-s2t render --input s2t.json --format markdown --output s2t.md
+# Optional Excel support: python -m pip install .[excel]
+aisl-s2t render --input s2t.json --format xlsx --output s2t.xlsx
 ```
 
-The S2T application pins the exact `(system_id, revision_id)`, loads the canonical
-`sql-analysis/v1` Integration Profile and requires these published capabilities:
+Excel contains the same 26 columns, a Row audit sheet and revision information. It writes
+literal text (no formulas); overlong cells fail explicitly instead of truncating. XLSX logical
+content is deterministic; ZIP metadata bytes need not be identical. Full same-corpus semantic
+parity and final delivery acceptance remain separate work.
 
-- `common.sql-target-resolution`;
-- `common.sql-target-value-source-mapping`.
-
-If either capability is missing, the build fails closed instead of silently creating
-a reduced or guessed S2T.
-
-## Revision-backed deterministic flow
-
-1. `find_sql_target_candidates` is paged completely. `rank` is never treated as
-   confidence or finality. Explicit intermediate and disabled targets are excluded;
-   eligible observed workflow/published targets are deduplicated by published identity.
-2. For every eligible target, `list_sql_target_value_sources` is read in bounded
-   target-column pages. Every `sources[]` endpoint is preserved independently.
-3. A physical target relation is used only when AISL reports
-   `target_relation_recommendation_status=confirmed_unique`; otherwise the observed
-   logical workflow target identity is preserved without guessing a physical schema.
-4. Only `source_relation_role=driver_path` can populate primary `T-src*` fields.
-   Enrichment, driver candidates and unknown roles never replace a missing primary
-   source.
-5. `target_expression_refs` are resolved only against the page's published
-   `target_expressions`. Resolved non-direct expressions may populate `T-src-f`;
-   expression refs are never interpreted as confidence or ranking.
-6. `sources=[]` and unresolved source evidence retain a truthful target-only row.
-7. Exact visible 26-column duplicates are removed deterministically; distinct source
-   endpoints remain distinct rows.
-8. Public gaps are retained in the audit sidecar. Truncated gap pages are reported in
-   retrieval audit metadata rather than guessed or reconstructed from source.
-
-## Output
-
-CSV uses the canonical `report/s2t/v1` 26-column contract exactly. The second record
-contains the canonical column descriptions. Values not supported by public AISL
-evidence remain empty.
-
-The audit sidecar contains:
-
-- exact `system_id` and `revision_id`;
-- deterministic row provenance and typed residual gaps;
-- mapping IDs used for visible rows;
-- Integration Profile id and required capabilities;
-- target discovery/page counts;
-- skipped intermediate/disabled target counts;
-- per-target retrieval counts and gap truncation indicators.
-
-## Tests
-
-```bash
-python -m pytest tests -q
-```
-
-Revision adapter tests cover exact revision pinning, capability gating, target
-selection without rank-based winner choice, multiple real source endpoints,
-expression references, target-only gaps and fail-closed malformed public contracts.
-Production code contains no acceptance-corpus names or paths.
+Run targeted tests with `python -m pytest -q tests`. This stage is a bounded implementation candidate,
+not an accepted release.

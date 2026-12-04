@@ -1,425 +1,235 @@
+"""Compose already published observations; never infer or resolve SQL identities."""
 from __future__ import annotations
-
-import csv
-from dataclasses import dataclass
-import hashlib
-import io
 import json
-from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
-
-from .gaps import (
-    TypedGap,
-    classify_consumer_convention_residuals,
-    classify_primary_source_residuals,
-    classify_public_mapping_gaps,
-    combine_typed_gaps,
-)
-from .primary_source import PrimarySourceDecision, collapse_primary_sources
+from .revision_source import require, BATCH_PROCESSING_IDS
 
 
-S2T_COLUMNS = (
-    "T-trg-platform",
-    "T-trg-instance",
-    "T-trg-schema",
-    "T-trg",
-    "UserName",
-    "T-trg-f",
-    "target_data_relevance",
-    "target_data_hist",
-    "target_data_freq",
-    "T-src-platform",
-    "T-src-instance",
-    "T-src-schema",
-    "T-src",
-    "T-src-main",
-    "T-src-f-name",
-    "T-src-f",
-    "T-src-join",
-    "T-src-join-on",
-    "T-src-where",
-    "T-src-group",
-    "T-k",
-    "T-hist-type",
-    "T-hist-role",
-    "codeDatamart",
-    "Datamart.description_source",
-    "Table.description_source",
-)
-
-S2T_DESCRIPTIONS = (
-    "Наименование платформы где лежит целевая таблица",
-    "Наименование инстанса, где лежит таблица-приемник",
-    "Наименование схемы приемника",
-    "Наименование таблицы приемника",
-    "Ответственный за конкретную таблицу (почта в домене Альфа)",
-    "Наименование поля приемника\n*рекомендовано к заполнению, обязательно для заполнения в случае связи 1:1",
-    "Актуальность данных(T-N, актуальность данных в таблице)  ",
-    "Историчность(дата начала расчета данных в таблице)  ",
-    "Частота расчёта таблицы  ",
-    "Наименование платформы где лежит таблица-источник",
-    "Наименование инстанса, где лежит таблица-источник",
-    "Наименование схемы источника",
-    "Наименование таблицы источника",
-    "Наименование главной таблицы",
-    "Наименование поля источника\n*рекомендовано к заполнению, обязательно для заполнения в случае связи 1:1",
-    "Трансформация поля источника",
-    "Дополнительная таблица-источник",
-    "Условия соединения с дополнительной таблицей",
-    "Условия фильтрации исходного набора",
-    "Группировка",
-    "K-таблица",
-    "СОД",
-    "Роль в истории",
-    "ID Витрины",
-    "Источник расчёта(Бизнес-описание источников расчета на уровне витрин)  ",
-    "Источник расчёта(Бизнес-описание источников расчета на уровне таблиц)  ",
-)
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-@dataclass(frozen=True)
-class RowAudit:
-    row_id: str
-    target_relation: str
-    target_column: str
-    source_relation: str | None
-    source_column: str | None
-    basis: str
-    mapping_ids: tuple[str, ...]
-    primary_templates: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "row_id": self.row_id,
-            "target_relation": self.target_relation,
-            "target_column": self.target_column,
-            "source_relation": self.source_relation,
-            "source_column": self.source_column,
-            "basis": self.basis,
-            "mapping_ids": list(self.mapping_ids),
-            "primary_templates": list(self.primary_templates),
-        }
+def without_code(value):
+    # The span descriptor is evidence; the source body is not an S2T output.
+    if isinstance(value, dict):
+        return {k: without_code(v) for k, v in value.items() if not (k == 'text' and 'span_id' in value)}
+    if isinstance(value, list):
+        return [without_code(v) for v in value]
+    return value
 
 
-@dataclass(frozen=True)
-class BuildResult:
-    rows: tuple[tuple[str, ...], ...]
-    row_audit: tuple[RowAudit, ...]
-    gaps: tuple[TypedGap, ...]
-    primary_source_decisions: tuple[PrimarySourceDecision, ...]
-
-    def audit_payload(self, *, system_id: str = "", revision_id: str = "") -> dict[str, Any]:
-        counts_by_type: dict[str, int] = {}
-        for gap in self.gaps:
-            counts_by_type[gap.gap_type] = counts_by_type.get(gap.gap_type, 0) + 1
-        return {
-            "schema_version": "aisl_s2t_deterministic_audit/v1",
-            "system_id": system_id or None,
-            "revision_id": revision_id or None,
-            "counts": {
-                "deterministic_rows": len(self.rows),
-                "row_audit_records": len(self.row_audit),
-                "typed_gaps": len(self.gaps),
-                "typed_gaps_by_type": dict(sorted(counts_by_type.items())),
-                "primary_source_decisions": len(self.primary_source_decisions),
-                "resolved_primary_source_decisions": sum(1 for item in self.primary_source_decisions if item.status == "resolved"),
-                "unresolved_primary_source_decisions": sum(1 for item in self.primary_source_decisions if item.status != "resolved"),
-            },
-            "row_audit": [item.to_dict() for item in self.row_audit],
-            "gaps": [item.to_dict() for item in self.gaps],
-        }
+def _ordered(rows):
+    return sorted(rows, key=canonical)
 
 
-def _text(value: Any) -> str:
-    return str(value or "").strip()
+def _projection_map(a):
+    return {p['sql_projection_id']: p for p in a['processing']['projections']}
 
 
-def _target_key(row: Mapping[str, Any]) -> tuple[str, str]:
-    return (
-        _text(row.get("workflow_target_logical_name") or row.get("target_relation") or row.get("target")),
-        _text(row.get("target_column") or row.get("target_field")),
-    )
+def _origin(o, projections):
+    trace = o.get('origin') or {}
+    identity = o.get('source_identity') or {}
+    projection = projections.get(o.get('root_projection_id'))
+    constant = projection is not None and projection.get('expression_kind') == 'literal_or_constant'
+    kind = ('constant' if constant and not o.get('source_relation_name') and not o.get('source_column') else
+            'source_observation' if o.get('source_relation_name') else 'unresolved')
+    return {'kind': kind, 'basis': 'published_origin', 'source': {
+        'relation_id': trace.get('relation_id'), 'usage_id': trace.get('usage_id'),
+        'relation_name': o.get('source_relation_name'), 'column': o.get('source_column')},
+        'resolution_status': o.get('resolution_status'), 'identity': identity,
+        'contribution_role': o.get('source_contribution_role'), 'contribution_basis': o.get('source_contribution_basis'),
+        'branch': o.get('branch'), 'workflow_context_file': o.get('workflow_context_file'),
+        'root_projection': projection, 'trace': trace,
+        'observation_id': o['origin_id'], 'seed_id': o.get('seed_id')}
 
 
-def _relation_parts(relation: str) -> tuple[str, str]:
-    """Split an already-published relation identity into schema/table presentation.
+def _edge(row, kind, usages=None):
+    direct = kind == 'direct_lineage'
+    prefix = 'source' if direct else 'terminal'
+    id_field = {'direct_lineage':'sql_direct_column_lineage_id','physical_lineage':'sql_recursive_column_lineage_id',
+                'continued_lineage':'sql_producer_continued_column_lineage_id','local_lineage':'seed_id'}[kind]
+    source_kind = row.get(prefix+'_kind') or row.get('terminal_source_kind')
+    expr_kind = row.get('expression_kind') if direct else row.get('root_expression_kind')
+    relation = row.get(prefix+'_relation_name'); column = row.get(prefix+'_column')
+    relation_id = row.get(prefix+'_relation_id')
+    usage_id = row.get(prefix+'_column_usage_id')
+    usage_role = row.get('source_usage_role') if direct else None
+    if not direct and usage_id and relation_id and column:
+        usage = (usages or {}).get(usage_id)
+        # Preserve the published lexical usage role, not a new value contribution.
+        # Identity must match exactly; no matching by column/table spelling alone.
+        if usage and usage.get('relation_id') == relation_id and usage.get('column_name') == column:
+            usage_role = usage.get('usage_role')
+    kind_value = ('constant' if expr_kind == 'literal_or_constant' and not relation and not column else
+                  'parameter' if source_kind == 'semantic_parameter' else
+                  'expression_without_column' if source_kind == 'expression_without_column' else
+                  'source_observation' if relation else 'unresolved')
+    return {'kind':kind_value,
+            'basis':kind, 'source': {'relation_id':row.get(prefix+'_relation_id'), 'usage_id':row.get(prefix+'_column_usage_id'),
+                                    'relation_name':relation,'column':column},
+            'source_kind': source_kind,
+            'resolution_status':row.get('direct_lineage_status') if direct else row.get('lineage_status'),
+            'physical_origin_status': row.get('physical_origin_status'),
+            'source_usage_role':usage_role,
+            'branch':{'scope_id':row.get('source_scope_id'),'ordinal':row.get('branch_ordinal')} if direct else row.get('branch_path'),
+            'expression':row.get('expression') if direct else row.get('root_expression'),
+            'transformation_path':row.get('transformation_path'),
+            'workflow_context_file':row.get('workflow_context_file'),
+            'observation_id':row[id_field]}
 
-    This is formatting only. It does not infer a schema: unqualified relations keep
-    schema blank, while qualified identities split at the final dot.
-    """
-    text = _text(relation)
-    if not text:
-        return "", ""
-    if "." not in text:
-        return "", text
-    schema, table = text.rsplit(".", 1)
-    return schema, table
+
+def _projection_inputs(a, projections):
+    """Explicit projection-to-usage links, not a reconstruction of runtime lineage."""
+    usages = {u['sql_column_usage_id']:u for u in a['processing']['column_usages']}
+    roots = {o['root_projection_id'] for o in a['origins'] if o.get('root_projection_id')}
+    for pid in sorted(roots):
+        p = projections.get(pid)
+        if p is None:  # explicit missing_projection_ids retained below
+            continue
+        for uid in p.get('source_column_usage_ids', []):
+            u = usages.get(uid)
+            if u is None:
+                yield {'kind':'unresolved','basis':'projection_input','observation_id':uid,'root_projection':p,
+                       'source':{'usage_id':uid}, 'resolution_status':'missing_usage_evidence'}
+            else:
+                yield {'kind':('parameter' if u.get('resolution_status')=='semantic_parameter' else 'source_observation' if u.get('relation_name') else 'unresolved'),'basis':'projection_input','observation_id':uid,'root_projection':p,
+                       'source':{'usage_id':uid,'relation_id':u.get('relation_id'),'relation_name':u.get('relation_name'), 'column':u.get('column_name')},
+                       'resolution_status':u.get('resolution_status'),'source_usage_role':u.get('usage_role'),'branch':{'scope_id':u.get('scope_id')}}
+        if p.get('expression_kind') == 'literal_or_constant' and not p.get('source_column_usage_ids'):
+            yield {'kind':'constant','basis':'projection_input','observation_id':pid,'root_projection':p,
+                   'source':{},'resolution_status':p.get('resolution_status')}
 
 
-def _metadata_index(target_fields: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], Mapping[str, Any]]:
-    result: dict[tuple[str, str], Mapping[str, Any]] = {}
-    for item in target_fields:
-        key = _target_key(item)
-        if all(key):
-            result[key] = item
+def _group(observations):
+    # Exact semantic observation, including role/status/branch/trace. Keep every supporting ID.
+    groups = {}
+    for o in observations:
+        body = {k:v for k,v in o.items() if k not in ('observation_id','seed_id')}
+        key = canonical(body)
+        group = groups.setdefault(key, {**body, 'supports':[]})
+        support = {'observation_id':o['observation_id']}
+        if o.get('seed_id') is not None:
+            support['seed_id'] = o['seed_id']
+        if support not in group['supports']:
+            group['supports'].append(support)
+    return [{**groups[k],'supports':_ordered(groups[k]['supports'])} for k in sorted(groups)]
+
+
+def branch_key(mapping):
+    branch = mapping.get('branch')
+    if not isinstance(branch, dict) or not branch.get('source_branch_scope_id'):
+        return None
+    return {'workflow_context_file':mapping.get('workflow_context_file'),
+            'scope_id':branch['source_branch_scope_id'], 'ordinal':branch.get('source_branch_ordinal'),
+            'name':branch.get('source_branch'), 'branch_relation_id':branch.get('branch_relation_id'),
+            'branch_relation_name':branch.get('branch_relation_name')}
+
+
+def branch_drivers(attributes, *, complete_table):
+    groups = {}
+    for a in attributes:
+        for mapping in a['mappings']:
+            if mapping['basis'] != 'published_origin':
+                continue
+            branch = branch_key(mapping)
+            if branch is None:
+                continue
+            row = groups.setdefault(canonical(branch), {'branch':branch,'candidates':{}})
+            identity = mapping.get('identity') or {}
+            source = mapping['source']
+            if (mapping['branch'].get('source_relation_role') != 'driver_path' or
+                not identity.get('terminal_field_identity_resolved') or not source.get('relation_id') or
+                not source.get('relation_name') or (mapping.get('trace') or {}).get('terminal_semantic_role') in
+                ('internal_intermediate','external_or_shared_intermediate')):
+                continue
+            endpoint = {k:source[k] for k in ('relation_id','relation_name')}
+            candidate = row['candidates'].setdefault(canonical(endpoint), {**endpoint,'statuses':set(),'origin_ids':set()})
+            candidate['statuses'].add(mapping.get('resolution_status') or 'not_observed')
+            candidate['origin_ids'].update(s['observation_id'] for s in mapping['supports'])
+    result = []
+    for k in sorted(groups):
+        g = groups[k]
+        candidates = [{**c,'statuses':sorted(c['statuses']),'origin_ids':sorted(c['origin_ids'])} for c in sorted(g['candidates'].values(),key=lambda c:(c['relation_id'],c['relation_name']))]
+        result.append({'branch':g['branch'],'coverage':'complete_table' if complete_table else 'selected_attributes',
+                       'status':'unique_observed_candidate' if len(candidates)==1 else 'ambiguous' if candidates else 'not_observed',
+                       'candidates':candidates})
     return result
 
 
-def _exact_linked_expressions(row: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return only explicitly linked, resolved, non-direct target expressions.
+def _pool_workflow_sql_context(table_context, shared):
+    """Store exact file contexts and parameters once in the existing report pool.
 
-    The builder deliberately does not reinterpret raw SQL text or guess whether a
-    root expression is direct. Callers may pass compact public-tool expression rows
-    through ``linked_target_expressions``/``target_expressions`` or exact single
-    ``target_expression`` + ``target_expression_kind`` fields.
+    This is presentation only: retain ordered occurrences at each original owner.
+    No name matching, parameter evaluation, or merging of distinct identities.
     """
-    candidates: list[Mapping[str, Any]] = []
-    for key in ("linked_target_expressions", "target_expressions"):
-        value = row.get(key)
-        if isinstance(value, Mapping):
-            candidates.append(value)
-        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            candidates.extend(item for item in value if isinstance(item, Mapping))
-    if row.get("target_expression") not in (None, ""):
-        candidates.append({
-            "expression": row.get("target_expression"),
-            "expression_kind": row.get("target_expression_kind"),
-            "resolution_status": row.get("target_expression_status") or "resolved",
-        })
+    def pool(owner, collection):
+        if collection not in owner:
+            return owner
+        ref_key = collection + '_refs'
+        require(ref_key not in owner, 'duplicate context reference representation: ' + collection)
+        rows = owner[collection]
+        require(isinstance(rows, list), 'expected context list: ' + collection)
+        refs = []
+        for row in rows:
+            key = row.get(BATCH_PROCESSING_IDS[collection])
+            require(isinstance(key, str) and key, 'missing context identity: ' + collection)
+            require(key not in shared[collection] or shared[collection][key] == row,
+                    'conflicting processing fact: ' + collection)
+            shared[collection][key] = row
+            refs.append(key)
+        return {**{k:v for k,v in owner.items() if k != collection}, ref_key:refs}
 
-    expressions: set[str] = set()
-    for item in candidates:
-        expression = _text(item.get("expression"))
-        kind = _text(item.get("expression_kind"))
-        status = _text(item.get("resolution_status") or item.get("status") or "resolved")
-        if expression and status == "resolved" and kind and kind != "direct_column":
-            expressions.add(expression)
-    return tuple(sorted(expressions))
+    def sql_context(context):
+        return pool(pool(context, 'file_contexts'), 'parameters')
 
-
-def _expressions_for_decision(
-    decision: PrimarySourceDecision,
-    mapping_rows_by_id: Mapping[str, Mapping[str, Any]],
-) -> tuple[str, ...]:
-    expressions: set[str] = set()
-    for mapping_id in decision.mapping_ids:
-        row = mapping_rows_by_id.get(mapping_id)
-        if row:
-            expressions.update(_exact_linked_expressions(row))
-    return tuple(sorted(expressions))
-
+    result = dict(table_context)
+    if 'processing' in result:
+        result['processing'] = sql_context(result['processing'])
+    workflow = result.get('workflow_context')
+    if workflow is not None:
+        result['workflow_context'] = {**workflow, 'workflows':[
+            {**w, 'sql_context':sql_context(w['sql_context'])} if w.get('sql_context') is not None else w
+            for w in workflow['workflows']]}
+    # All full file-context identities have now been checked. Normalize their
+    # nested parameters only once, without mutating input facts.
+    for key, row in shared['file_contexts'].items():
+        shared['file_contexts'][key] = pool(row, 'parameters')
+    return result
 
 
-
-def _observed_source_column_for_decision(
-    decision: PrimarySourceDecision,
-    mapping_rows_by_id: Mapping[str, Mapping[str, Any]],
-) -> str:
-    columns = {
-        _text(row.get("source_sql_column") or row.get("immediate_source_column"))
-        for mapping_id in decision.mapping_ids
-        for row in [mapping_rows_by_id.get(mapping_id) or {}]
-        if _text(row.get("source_sql_column") or row.get("immediate_source_column"))
-    }
-    if len(columns) == 1:
-        return next(iter(columns))
-    return ""
-
-def _base_row(target_relation: str, target_column: str, metadata: Mapping[str, Any] | None) -> list[str]:
-    row = ["" for _ in S2T_COLUMNS]
-    target_schema, target_table = _relation_parts(target_relation)
-    values = {
-        "T-trg-schema": target_schema,
-        "T-trg": target_table,
-        "T-trg-f": target_column,
-    }
-    if metadata:
-        allowed_metadata_columns = {
-            "T-trg-platform", "T-trg-instance", "T-trg-schema", "T-trg", "UserName", "T-trg-f",
-            "target_data_relevance", "target_data_hist", "target_data_freq", "T-k", "T-hist-type",
-            "T-hist-role", "codeDatamart", "Datamart.description_source", "Table.description_source",
-        }
-        for column in allowed_metadata_columns:
-            if column in metadata and metadata.get(column) not in (None, ""):
-                values[column] = _text(metadata.get(column))
-    for column, value in values.items():
-        row[S2T_COLUMNS.index(column)] = value
-    return row
-
-
-def _row_id(row: Sequence[str]) -> str:
-    encoded = json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return "s2t-row-" + hashlib.sha256(encoded).hexdigest()[:24]
-
-
-def _row_sort_key(row: Sequence[str]) -> tuple[str, ...]:
-    indices = [
-        S2T_COLUMNS.index("T-trg-schema"),
-        S2T_COLUMNS.index("T-trg"),
-        S2T_COLUMNS.index("T-trg-f"),
-        S2T_COLUMNS.index("T-src-schema"),
-        S2T_COLUMNS.index("T-src"),
-        S2T_COLUMNS.index("T-src-f-name"),
-    ]
-    prefix = tuple(row[index] for index in indices)
-    return (*prefix, *tuple(row))
-
-
-def build_deterministic_s2t(
-    mapping_rows: Iterable[Mapping[str, Any]],
-    *,
-    mapping_gaps: Iterable[Mapping[str, Any]] = (),
-    environment_resolutions: Iterable[Mapping[str, Any]] = (),
-    target_fields: Iterable[Mapping[str, Any]] = (),
-    column_usage_contexts: Iterable[Mapping[str, Any]] = (),
-) -> BuildResult:
-    """Build canonical deterministic S2T rows from serialized public AISL evidence.
-
-    No target names, file paths, platform names or corpus-specific literals are
-    interpreted. Candidate producer sets remain owned by AISL public evidence.
-    """
-    mapping_rows = [dict(item) for item in mapping_rows]
-    mapping_gaps = [dict(item) for item in mapping_gaps]
-    environment_resolutions = [dict(item) for item in environment_resolutions]
-    target_fields = [dict(item) for item in target_fields]
-    column_usage_contexts = [dict(item) for item in column_usage_contexts]
-
-    primary = collapse_primary_sources(
-        mapping_rows,
-        environment_resolutions=environment_resolutions,
-    )
-    metadata = _metadata_index(target_fields)
-    mappings_by_id = {
-        _text(row.get("mapping_id")): row
-        for row in mapping_rows
-        if _text(row.get("mapping_id"))
-    }
-
-    observed_targets: set[tuple[str, str]] = set(metadata)
-    observed_targets.update(key for key in (_target_key(row) for row in mapping_rows) if all(key))
-    observed_targets.update(key for key in (_target_key(row) for row in mapping_gaps) if all(key))
-
-    rows_with_audit: list[tuple[tuple[str, ...], RowAudit]] = []
-    resolved_targets: set[tuple[str, str]] = set()
-    for decision in primary:
-        target_key = (decision.target_relation, decision.target_column)
-        if decision.status not in {"resolved", "template"} or not decision.source_relation:
-            continue
-        resolved_targets.add(target_key)
-        base = _base_row(decision.target_relation, decision.target_column, metadata.get(target_key))
-        source_schema, source_table = _relation_parts(decision.source_relation)
-        base[S2T_COLUMNS.index("T-src-schema")] = source_schema
-        base[S2T_COLUMNS.index("T-src")] = source_table
-        observed_source_column = _observed_source_column_for_decision(decision, mappings_by_id)
-        base[S2T_COLUMNS.index("T-src-f-name")] = observed_source_column
-        expressions = _expressions_for_decision(decision, mappings_by_id) or ("",)
-        for expression in expressions:
-            row = list(base)
-            row[S2T_COLUMNS.index("T-src-f")] = expression
-            frozen = tuple(row)
-            rows_with_audit.append((
-                frozen,
-                RowAudit(
-                    row_id=_row_id(frozen),
-                    target_relation=decision.target_relation,
-                    target_column=decision.target_column,
-                    source_relation=decision.source_relation,
-                    source_column=observed_source_column or None,
-                    basis=decision.basis,
-                    mapping_ids=decision.mapping_ids,
-                    primary_templates=decision.primary_templates,
-                ),
-            ))
-
-    # Preserve every observed target field even when source evidence is absent,
-    # ambiguous, lookup-only or otherwise insufficient. Exact row dedupe below
-    # prevents diagnostic multiplicity from duplicating target-only CSV rows.
-    for target_relation, target_column in sorted(observed_targets - resolved_targets):
-        row = tuple(_base_row(target_relation, target_column, metadata.get((target_relation, target_column))))
-        rows_with_audit.append((
-            row,
-            RowAudit(
-                row_id=_row_id(row),
-                target_relation=target_relation,
-                target_column=target_column,
-                source_relation=None,
-                source_column=None,
-                basis="target_observed_primary_source_not_resolved",
-                mapping_ids=tuple(sorted({
-                    _text(item.get("mapping_id"))
-                    for item in mapping_rows
-                    if _target_key(item) == (target_relation, target_column) and _text(item.get("mapping_id"))
-                })),
-                primary_templates=(),
-            ),
-        ))
-
-    # Exact canonical row dedupe. Merge provenance for duplicate visible rows.
-    audit_by_row: dict[tuple[str, ...], list[RowAudit]] = {}
-    for row, audit in rows_with_audit:
-        audit_by_row.setdefault(row, []).append(audit)
-    rows = tuple(sorted(audit_by_row, key=_row_sort_key))
-    merged_audit: list[RowAudit] = []
-    for row in rows:
-        items = audit_by_row[row]
-        merged_audit.append(RowAudit(
-            row_id=_row_id(row),
-            target_relation=items[0].target_relation,
-            target_column=items[0].target_column,
-            source_relation=items[0].source_relation,
-            source_column=items[0].source_column,
-            basis="+".join(sorted({item.basis for item in items})),
-            mapping_ids=tuple(sorted({value for item in items for value in item.mapping_ids})),
-            primary_templates=tuple(sorted({value for item in items for value in item.primary_templates})),
-        ))
-
-    public_gaps = classify_public_mapping_gaps(
-        mapping_gaps,
-        mapping_rows=mapping_rows,
-        column_usage_contexts=column_usage_contexts,
-        environment_semantic_decisions=environment_resolutions,
-    )
-    primary_gaps = classify_primary_source_residuals(
-        primary,
-        environment_semantic_decisions=environment_resolutions,
-    )
-    convention_gaps = classify_consumer_convention_residuals(
-        mapping_rows,
-        resolved_primary_targets=resolved_targets,
-    )
-    gaps = tuple(combine_typed_gaps(public_gaps, primary_gaps, convention_gaps))
-
-    return BuildResult(
-        rows=rows,
-        row_audit=tuple(merged_audit),
-        gaps=gaps,
-        primary_source_decisions=tuple(primary),
-    )
-
-
-def render_s2t_csv(rows: Iterable[Sequence[str]]) -> str:
-    buffer = io.StringIO(newline="")
-    writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(S2T_COLUMNS)
-    writer.writerow(S2T_DESCRIPTIONS)
-    for row in rows:
-        values = tuple(_text(value) for value in row)
-        if len(values) != len(S2T_COLUMNS):
-            raise ValueError(f"S2T row has {len(values)} fields; expected {len(S2T_COLUMNS)}")
-        writer.writerow(values)
-    return buffer.getvalue()
-
-
-def write_build_outputs(
-    result: BuildResult,
-    *,
-    csv_path: str | Path,
-    audit_path: str | Path,
-    system_id: str = "",
-    revision_id: str = "",
-) -> None:
-    Path(csv_path).write_text(render_s2t_csv(result.rows), encoding="utf-8", newline="")
-    Path(audit_path).write_text(
-        json.dumps(result.audit_payload(system_id=system_id, revision_id=revision_id), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+def build_s2t(table, attributes, *, depth='terminal'):
+    require(depth in ('direct','terminal'), 'unsupported depth')
+    out = []
+    shared = {k: {} for k in BATCH_PROCESSING_IDS}
+    for a in sorted(attributes, key=lambda a:a['attribute']['attribute_id']):
+        projections = _projection_map(a)
+        if depth == 'terminal':
+            observations = [_origin(o,projections) for o in a['origins']]
+            # Keep source-local and physical/continued observations separate;
+            # they are not asserted equivalent to an origin or to each other.
+            usages = {u['sql_column_usage_id']:u for u in a['processing']['column_usages']}
+            for k in ('local_lineage','physical_lineage','continued_lineage'):
+                observations.extend(_edge(row,k,usages) for row in a[k])
+        else:
+            observations = [_edge(row,'direct_lineage') for row in a['direct_lineage']]
+            observations.extend(_projection_inputs(a, projections))
+        facts = {k:v for k,v in a.items() if k not in ('attribute','enrichment','workflow_context','processing','gap_code_links')}
+        refs = {}
+        for k, rows in {**a['processing'], 'gap_code_links':a['gap_code_links']}.items():
+            refs[k] = []
+            for row in rows:
+                key = row[BATCH_PROCESSING_IDS[k]]
+                require(key not in shared[k] or shared[k][key] == row, 'conflicting processing fact: ' + k)
+                shared[k][key] = row
+                refs[k].append(key)
+        facts['processing_refs'] = refs
+        out.append({'target':a['attribute'], 'mappings':_group(observations),
+                    'source_status':'observations_available' if observations else 'no_observation_at_requested_depth',
+                    'facts':facts})
+    table_context = _pool_workflow_sql_context(
+        {k:v for k,v in table.items() if k not in ('schema_version','system_id','revision_id','table','enrichment','attribute_page')}, shared)
+    return without_code({'schema_version':'aisl-s2t/v3','system_id':table['system_id'], 'revision_id':table['revision_id'],
+                         'depth':depth,'target_table':table['table'],
+                         'table_context':table_context,
+                         'processing':{k:[rows[i] for i in sorted(rows)] for k,rows in shared.items()},
+                         'branch_drivers':branch_drivers(out,complete_table=len(out)==table['attribute_count']),
+                         'selected_attribute_count':len(out),'attributes':out})
