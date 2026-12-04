@@ -25,18 +25,22 @@ def _unique(values):
 
 
 def _endpoint(mapping):
-    """Only a proven external terminal value field is eligible for replica columns."""
+    """Proven terminal external inputs to the target value, including CASE/IF predicates."""
     identity = mapping.get('identity') or {}
     trace = mapping.get('trace') or {}
     source = mapping['source']
     schema, table = _relation_parts(source.get('relation_name'))
     if (mapping['basis'] == 'published_origin' and mapping['kind'] == 'source_observation'
-            and mapping.get('contribution_role') == 'projection_value'
+            and (mapping.get('contribution_role') in ('projection_value', 'conditional_value')
+                 or (mapping.get('contribution_role') == 'conditional_predicate'
+                     and mapping.get('contribution_basis') in ('observed_projection_chain',
+                         'parser_projection_expression_path_conditional_predicate')))
             and trace.get('terminal_semantic_role') == 'external_source'
             and trace.get('terminal_classification_status') == 'confirmed'
             and identity.get('terminal_field_identity_resolved') is True
             and mapping.get('resolution_status') in ('resolved', 'partial')
-            and source.get('relation_id') and source.get('usage_id') and source.get('column')
+            and source.get('relation_id') and source.get('column')
+            and (source.get('usage_id') or mapping.get('contribution_basis') == 'observed_projection_chain')
             and table and not any(c in table for c in '${}')):
         # An observed table and field can be exact even when its schema is not.
         # Never populate an unconfirmed physical schema.
@@ -52,11 +56,12 @@ def _source_label(mapping):
 
 
 def _related(mapping, other):
-    """Match local evidence by the exact published seed AND usage identity, not names."""
+    """Match exact published seed and field identity, including propagated fields."""
     if mapping['basis'] != 'published_origin' or other['basis'] != 'local_lineage':
         return False
     u = mapping['source'].get('usage_id')
-    if (not u or u != other['source'].get('usage_id')
+    if (u != other['source'].get('usage_id')
+            or not mapping['source'].get('relation_id')
             or mapping['source'].get('relation_id') != other['source'].get('relation_id')
             or mapping['source'].get('column') != other['source'].get('column')):
         return False
@@ -80,6 +85,55 @@ def _scope_ids(mapping, projections):
         ids.add(projections.get(step.get('projection_id'), {}).get('scope_id'))
     return ids - {None}
 
+
+
+def _value_relation_ids(mapping, indices):
+    trace = mapping.get('trace') or {}
+    branch = mapping.get('branch') or {}
+    ids = set(trace.get('value_path_relation_ids') or ())
+    ids.update(r.get('relation_id') for r in trace.get('relation_path', []))
+    if isinstance(branch, dict):
+        ids.update(r.get('relation_id') for r in branch.get('relation_path', []))
+    ids.add(mapping['source'].get('relation_id'))
+    projection = mapping.get('root_projection') or {}
+    ids.update((indices.get('column_usages', {}).get(u) or {}).get('relation_id')
+               for u in projection.get('source_column_usage_ids', []))
+    return ids - {None, ''}
+
+
+def _relevant_joins(joins, path_ids):
+    """Keep joins on the value path and joins that constrain the result row set.
+
+    Close over explicit left-side dependencies of a selected join. Unrelated outer
+    enrichments are not repeated for every projected attribute. This is a value
+    calculation description, not a reconstruction of join multiplicity.
+    """
+    relevant = set(path_ids)
+    selected = set()
+    for i, join in enumerate(joins):
+        kind = str(join.get('join_type') or '').lower()
+        if kind in {'inner', 'cross', 'semi', 'anti', 'left semi', 'left anti', 'right', 'full', 'right outer', 'full outer'}:
+            selected.add(i)
+            if join.get('right_relation_id'):
+                relevant.add(join['right_relation_id'])
+    for _ in range(len(joins) + 1):
+        old = len(selected), len(relevant)
+        for i, join in enumerate(joins):
+            if join.get('right_relation_id') in relevant or i in selected:
+                selected.add(i)
+                relevant.update(join.get('left_relation_ids') or ())
+                if join.get('left_relation_id'):
+                    relevant.add(join['left_relation_id'])
+        if old == (len(selected), len(relevant)):
+            break
+    return [join for i, join in enumerate(joins) if i in selected]
+
+
+def _effective_join_relation(join):
+    projected = (join.get('effective_identifiers') or {}).get('right_relation_name') or {}
+    if projected.get('status') in ('resolved', 'literal') and projected.get('effective_value'):
+        return projected['effective_value']
+    return join.get('right_relation_name')
 
 def _calculation(mapping, related, facts, indices):
     root = mapping.get('root_projection') or {}
@@ -122,10 +176,12 @@ def _calculation(mapping, related, facts, indices):
                 parts.append('SCHEMA CANDIDATES (not confirmed): ' + ', '.join(map(str,p['candidate_values'])))
     scope_ids = set().union(*(_scope_ids(m, indices['projections']) for m in (mapping,*related)))
     refs = facts['processing_refs']
-    for i in refs['joins']:
-        j = indices['joins'][i]
-        if j.get('scope_id') in scope_ids:
-            parts.append('JOIN ' + ' '.join(filter(None, (j.get('join_type'), j.get('right_relation_name'), j.get('predicate')))))
+    value_ids = set().union(*(_value_relation_ids(m, indices) for m in (mapping, *related)))
+    scope_ids.update((indices.get('relations', {}).get(r) or {}).get('scope_id') for r in value_ids)
+    scope_ids.discard(None)
+    joins = [indices['joins'][i] for i in refs['joins'] if indices['joins'][i].get('scope_id') in scope_ids]
+    for j in _relevant_joins(joins, value_ids):
+        parts.append('JOIN ' + ' '.join(filter(None, (j.get('join_type'), _effective_join_relation(j), j.get('predicate')))))
     for i in refs['scopes']:
         s = indices['scopes'][i]
         if i not in scope_ids:
@@ -154,8 +210,8 @@ def _gap_notes(facts):
 def report_rows(report):
     """One row per evidenced endpoint and distinct calculation; no intermediate endpoints.
 
-    Other observations (including conditions and unresolved origins) remain in calculation
-    as explicitly qualified notes, never silently promoted to replica value sources.
+    Proven projection predicates are inputs to computed values, not row-set filters.
+    Other observations remain explicitly qualified in calculation.
     """
     require(report.get('schema_version') == 'aisl-s2t/v3', 'unexpected internal S2T composition')
     require(report['depth'] == 'terminal', 'S2T requires terminal sources')
@@ -174,9 +230,11 @@ def report_rows(report):
         rows = set()
         for m, ms in observations:
             parts = _calculation(m,ms,facts,indices)
-            # Keep control dependencies visibly separate from value sources.
+            # A parser-proven CASE/IF projection predicate determines the
+            # computed value. Keep its distinct role explicit, not a row filter.
             if m.get('contribution_role') == 'conditional_predicate':
-                parts.insert(0,'CONDITION (not a value source)')
+                parts.insert(0, 'CONDITION (determines target value)' if any(_endpoint(m))
+                             else 'CONDITION (not a confirmed value dependency)')
             rows.add((*target,*_endpoint(m),'\n'.join(_unique(parts+gaps))))
         if not rows:
             rows.add((*target,'','','','\n'.join(['SOURCE UNRESOLVED: '+a['source_status'],*gaps])))

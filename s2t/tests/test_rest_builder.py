@@ -125,7 +125,7 @@ def test_seven_column_projection_preserves_value_and_conditions():
     from aisl_s2t.presentation import report_rows
     a=attr();a['origins']=[external_origin(a)]
     a['processing']['scopes']=[{'sql_select_scope_id':'scope','where_predicate':'active=1','group_by_clause':'x'}]
-    a['processing']['joins']=[{'sql_join_edge_id':'j','scope_id':'scope','join_type':'left','right_relation_name':'ref','predicate':'x=ref.id'}]
+    a['processing']['joins']=[{'sql_join_edge_id':'j','scope_id':'scope','join_type':'left','right_relation_id':'r','right_relation_name':'ref','predicate':'x=ref.id'}]
     t=response([a],0,1);t['table']['name']='dm.target';r=list(report_rows(build_s2t(t,[a])))
     assert len(r)==1 and r[0][:6]==('dm','target','a','replica','source','x')
     for value in ('CAST(x AS BIGINT) AS a','BRANCH: branch_1','WHERE: active=1','GROUP BY: x','JOIN left ref x=ref.id'):
@@ -138,7 +138,7 @@ def test_unconfirmed_sources_do_not_become_replica_fields(changes):
     a=attr();a['origins']=[external_origin(a,**changes)]
     row,=report_rows(build_s2t(response([a],0,1),[a]))
     assert row[3:6]==('','','') and 'UNCONFIRMED SOURCE' in row[6] and 'source.x' in row[6]
-    if changes.get('role')=='conditional_predicate': assert 'not a value source' in row[6]
+    if changes.get('role')=='conditional_predicate': assert 'not a confirmed value dependency' in row[6]
 
 
 def test_partial_schema_retains_known_table_and_field():
@@ -251,3 +251,38 @@ def test_empty_table_presentation_exposes_gap_without_fake_attribute(tmp_path,ap
     assert list(csv.reader(io.StringIO(out.read_text())))==[list(S2T_COLUMNS)]
     assert 'No published attributes' in capsys.readouterr().err
     assert list(tmp_path.iterdir())==[out]
+
+
+def test_propagated_terminal_without_usage_and_relevant_joins():
+    from aisl_s2t.presentation import report_rows
+    a=attr();o=external_origin(a,role='conditional_value');o['origin']['usage_id']=None
+    o['origin']['value_path_relation_ids']=['r','stage'];o['source_contribution_basis']='observed_projection_chain'
+    a['origins']=[o]
+    a['processing']['joins']=[
+        {'sql_join_edge_id':'j1','scope_id':'scope','join_type':'left','right_relation_id':'stage','right_relation_name':'citizenship','predicate':'x=stage.id'},
+        {'sql_join_edge_id':'j2','scope_id':'scope','join_type':'left','right_relation_id':'unrelated','right_relation_name':'education','predicate':'x=edu.id'},
+        {'sql_join_edge_id':'j3','scope_id':'scope','join_type':'inner','right_relation_id':'filter','right_relation_name':'active_filter','predicate':'x=f.id'},
+    ]
+    row,=report_rows(build_s2t(response([a],0,1),[a]))
+    assert row[3:6]==('replica','source','x')
+    assert 'JOIN left citizenship' in row[6] and 'JOIN inner active_filter' in row[6]
+    assert 'education' not in row[6]
+    o.pop('source_contribution_basis')
+    row,=report_rows(build_s2t(response([a],0,1),[a]));assert row[3:6]==('','','')
+
+
+def test_proven_projection_predicate_is_computed_value_dependency():
+    from aisl_s2t.presentation import report_rows
+    a=attr(); o=external_origin(a,role='conditional_predicate');o['source_contribution_basis']='observed_projection_chain'
+    o['origin']['usage_id']=None
+    a['origins']=[o]
+    a['processing']['projections'][0].update(expression='CASE WHEN x = TRUE THEN 1 ELSE 0 END AS a',expression_kind='expression')
+    row,=report_rows(build_s2t(response([a],0,1),[a]))
+    assert row[3:6]==('replica','source','x')
+    assert 'CONDITION (determines target value)' in row[6] and 'CASE WHEN x = TRUE THEN 1 ELSE 0 END' in row[6]
+    o['source_contribution_basis']='unproven_predicate'
+    row,=report_rows(build_s2t(response([a],0,1),[a]))
+    assert row[3:6]==('','','')
+    o['source_contribution_basis']='observed_projection_chain';o['origin']['terminal_classification_status']='ambiguous'
+    row,=report_rows(build_s2t(response([a],0,1),[a]))
+    assert row[3:6]==('','','')
