@@ -1,4 +1,4 @@
-# aisl-s2t 0.1.0a10 — pinned REST consumer
+# aisl-s2t 0.1.0a11 — pinned REST consumer
 
 External deterministic application; no SDK, Framework imports, database, SQL parser,
 LLM, source checkout or Knowledge Base writes. It consumes only published Datamart Processing
@@ -22,14 +22,18 @@ may appear in calculation evidence but are never reported as replica endpoints.
 
 Replica columns describe terminal external value sources identified by published
 static evidence (not independent proof of a deployed replica). Only observed terminal field identities with confirmed external classification and
-explicit value contribution populate the table/column cells. The schema cell is
+explicit projection value contribution or parser-proven CASE/IF predicate that
+determines a projected value populate the table/column cells. The schema cell is
 filled only when the schema is resolved; otherwise the known table/column are
-retained and the unresolved schema is qualified in calculation. Unresolved/ambiguous/condition-only observations
+retained and the unresolved schema is qualified in calculation. Unresolved/ambiguous/unsupported condition observations
 retain their candidate names and qualifications in calculation; unknown endpoint cells
 are blank. Schema placeholders are not guessed. Literal expressions have blank replica
 cells and a CONSTANT marker. Relevant expressions, branch and scope conditions, JOINs,
 and gap qualifications are retained from published facts, not reconstructed by parsing.
-Local evidence is associated only through matching published seed and usage identities.
+Local evidence is associated through exact published seed and field identities, including
+propagated fields without a separate terminal usage. Conditional values and proven CASE/IF projection predicates are value
+dependencies; row-set filter and JOIN predicates alone are not replica endpoints. JOINs follow the observed value path and
+row-set constraints, not unrelated outer enrichments.
 Identical rows are deduplicated; differing branches/calculations remain separate.
 Empty published tables produce a header-only CSV and a warning on stderr (no fake attribute).
 Table-level warnings and revision identity are printed to stderr, not additional files.
