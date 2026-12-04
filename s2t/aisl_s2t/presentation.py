@@ -207,8 +207,8 @@ def _gap_notes(facts):
     return sorted(set(notes))
 
 
-def report_rows(report):
-    """One row per evidenced endpoint and distinct calculation; no intermediate endpoints.
+def _observation_rows(report):
+    """Collect evidenced endpoint/calculation observations; no intermediate endpoints.
 
     Proven projection predicates are inputs to computed values, not row-set filters.
     Other observations remain explicitly qualified in calculation.
@@ -239,6 +239,44 @@ def report_rows(report):
         if not rows:
             rows.add((*target,'','','','\n'.join(['SOURCE UNRESOLVED: '+a['source_status'],*gaps])))
         yield from sorted(rows)
+
+
+def _merge_calculations(calculations):
+    """Factor repeated evidence text without merging alternative paths or qualifiers."""
+    variants = sorted(set(calculations))
+    if len(variants) == 1:
+        return variants[0]
+    # Work on rendered text fragments, not SQL syntax. Each alternative retains
+    # its original sequence, including branch, status, conditions and gaps.
+    sequences = [v.split('\n') for v in variants]
+    fragments = dict.fromkeys(part for seq in sequences for part in seq)
+    numbers = {part: i for i, part in enumerate(fragments, 1)}
+    lines = ['CALCULATION EVIDENCE (numbered fragments):']
+    lines.extend(f'{number}: {part}' for part, number in numbers.items())
+    lines.append('VARIANTS (ordered evidence references, not executable SQL):')
+    lines.extend(f'VARIANT {i}: ' + ', '.join(str(numbers[part]) for part in seq)
+                 for i, seq in enumerate(sequences, 1))
+    return '\n'.join(lines)
+
+
+def group_rows(rows):
+    """Exactly one row per visible target/source key; unknown keys stay unknown.
+
+    This is the final presentation grouping, also usable on concatenated raw
+    observations. Distinct calculations are retained as separate alternatives.
+    """
+    groups = {}
+    for row in rows:
+        require(len(row) == len(S2T_COLUMNS), 'invalid S2T row width')
+        key = tuple(_text(v) for v in row[:6])
+        groups.setdefault(key, set()).add(_text(row[6]))
+    return [(*key, _merge_calculations(calculations))
+            for key, calculations in sorted(groups.items())]
+
+
+def report_rows(report):
+    """One row per target/replica identity, with separate calculation variants."""
+    yield from group_rows(_observation_rows(report))
 
 
 def safe_csv_cell(value):

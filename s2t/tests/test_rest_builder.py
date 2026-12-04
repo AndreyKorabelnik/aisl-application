@@ -153,10 +153,11 @@ def test_exact_seed_usage_link_and_multiple_branches():
     a=attr();origin=external_origin(a);a['origins']=[origin,{**origin,'origin_id':'o2','branch':{**origin['branch'],'source_branch':'branch_2'}}]
     a['local_lineage']=[{'seed_id':'s','terminal_column_usage_id':'u','terminal_relation_id':'r','terminal_relation_name':'${schema}.source','terminal_column':'x','lineage_status':'confirmed','transformation_path':[{'expression':'COALESCE(x,0)'}]},
                         {'seed_id':'different','terminal_column_usage_id':'other','terminal_relation_id':'r','terminal_relation_name':'intermediate','terminal_column':'x','lineage_status':'partial'}]
-    rows=list(report_rows(build_s2t(response([a],0,1),[a])));assert len(rows)==3
-    confirmed=[r for r in rows if r[3]];assert len(confirmed)==2
-    assert all('COALESCE(x,0)' in r[6] for r in confirmed)
-    assert any('branch_1' in r[6] for r in confirmed) and any('branch_2' in r[6] for r in confirmed)
+    rows=list(report_rows(build_s2t(response([a],0,1),[a])));assert len(rows)==2
+    confirmed,=[r for r in rows if r[3]]
+    assert confirmed[6].count('COALESCE(x,0)')==1
+    assert 'branch_1' in confirmed[6] and 'branch_2' in confirmed[6]
+    assert 'VARIANT 1:' in confirmed[6] and 'VARIANT 2:' in confirmed[6]
     assert any(not r[3] and 'intermediate.x' in r[6] for r in rows)
 
 
@@ -286,3 +287,31 @@ def test_proven_projection_predicate_is_computed_value_dependency():
     o['source_contribution_basis']='observed_projection_chain';o['origin']['terminal_classification_status']='ambiguous'
     row,=report_rows(build_s2t(response([a],0,1),[a]))
     assert row[3:6]==('','','')
+
+
+
+def test_group_rows_retains_distinct_ordered_variants_and_unknowns():
+    from aisl_s2t.presentation import group_rows, render_csv
+    import csv, io
+    key=('dm','t','a','replica','src','x')
+    unknown=('dm','t','a','','','')
+    partial=('dm','t','a','','src','x')
+    p1='CAST(x AS INT)\nBRANCH: b1\nWHERE: flag=1\nGAP: unresolved'
+    p2='CAST(x AS INT)\nBRANCH: b2\nWHERE: flag=2\nGAP: unresolved'
+    p3='WHERE: flag=2\nCAST(x AS INT)\nBRANCH: b2\nGAP: unresolved'
+    rows=[(*key,p1),(*key,p2),(*key,p3),(*key,p1),
+          (*unknown,'UNCONFIRMED SOURCE: s.a'),(*unknown,'CONSTANT'),
+          (*partial,'SCHEMA UNRESOLVED: s.x')]
+    result=group_rows(rows)
+    assert result==group_rows(reversed(rows)) and len(result)==3
+    assert {r[:6] for r in result}=={key,unknown,partial}
+    calc=next(r[6] for r in result if r[:6]==key)
+    assert calc.count('CAST(x AS INT)')==1 and calc.count('GAP: unresolved')==1
+    evidence, variants=calc.split('VARIANTS (ordered evidence references, not executable SQL):\n')
+    fragments=dict(line.split(': ',1) for line in evidence.splitlines()[1:])
+    recovered={'\n'.join(fragments[n] for n in line.split(': ',1)[1].split(', '))
+               for line in variants.splitlines()}
+    assert recovered=={p1,p2,p3}
+    assert 'UNCONFIRMED SOURCE: s.a' in result[0][6] and 'CONSTANT' in result[0][6]
+    assert result[1][6]=='SCHEMA UNRESOLVED: s.x'
+    assert [tuple(r) for r in list(csv.reader(io.StringIO(render_csv(result))))[1:]]==result
