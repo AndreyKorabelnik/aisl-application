@@ -84,10 +84,15 @@ def test_missing_selection(api):
 
 
 def test_cli_atomic_and_repeatable(api,tmp_path):
-    path=tmp_path/'s2t.json';args=['build','--base-url',api[0],'--system-id','sys','--revision-id','rev','--table-id','t','--output',str(path),'--page-size','1']
+    import csv, io
+    from aisl_s2t.presentation import S2T_COLUMNS
+    path=tmp_path/'s2t.csv';args=['build','--base-url',api[0],'--system-id','sys','--revision-id','rev','--table-id','t','--output',str(path),'--page-size','1']
     assert main(args)==0;first=path.read_bytes();assert main(args)==0 and path.read_bytes()==first
-    data=json.loads(first);a=data['attributes'][0];assert a['mappings'][0]['kind']=='constant';assert a['mappings'][0]['resolution_status']=='unresolved';assert 'raw code body' not in first.decode();assert 'text_sha256' in first.decode()
+    rows=list(csv.reader(io.StringIO(first.decode())));assert tuple(rows[0])==S2T_COLUMNS and len(rows)==4
+    assert all(len(r)==7 and r[3:6]==['','',''] and 'CONSTANT' in r[6] and 'NULL AS a' in r[6] for r in rows[1:])
+    assert b'raw code body' not in first and b'text_sha256' not in first
     assert main(args+['--attribute-id','missing'])==2 and path.read_bytes()==first
+    assert list(tmp_path.iterdir())==[path]
 
 
 def test_role_branch_and_identity_grouping():
@@ -107,15 +112,52 @@ def test_unobserved_is_not_absent():
     a=attr();a['origins']=[];r=build_s2t(response([a],0,1),[a])['attributes'][0];assert r['mappings']==[] and r['source_status']=='no_observation_at_requested_depth'
 
 
-def test_projection_and_audit(api,tmp_path):
-    from aisl_s2t.presentation import S2T_COLUMNS,render_projection
-    import csv,io,hashlib
-    r=RestReader(api[0],'sys','rev');t,a=load_table(r,'t');report=build_s2t(t,a);text,audit=render_projection(report,'csv');rows=list(csv.reader(io.StringIO(text)));assert tuple(rows[0])==S2T_COLUMNS and len(rows)==5 and all(len(x)==26 for x in rows)
-    assert all(x[11:15]==['','','',''] for x in rows[2:]) and all(x[15]=='NULL AS a' for x in rows[2:]);assert all(x['status']=='unresolved' for x in audit)
-    source=tmp_path/'report.json';source.write_text(json.dumps(report));out=tmp_path/'out.csv';assert main(['render','--input',str(source),'--format','csv','--output',str(out)])==0
-    side=json.loads((tmp_path/'out.csv.audit.json').read_text());assert side['canonical_report_sha256']==hashlib.sha256(source.read_bytes()).hexdigest();assert side['presentation_sha256']==hashlib.sha256(out.read_bytes()).hexdigest();assert side['rows']==audit
-    md,_=render_projection(report,'markdown');assert 'unresolved' in md and 'NULL AS a' in md
-    assert main(['render','--input',str(source),'--format','csv','--output',str(source)])==2
+def external_origin(a, *, relation='replica.source', column='x', role='projection_value', status='resolved', placeholder='resolved', terminal='external_source', branch='branch_1'):
+    a['processing']['projections'][0].update(expression='CAST(x AS BIGINT) AS a',expression_kind='expression',scope_id='scope')
+    return {**a['origins'][0], 'source_relation_name':relation, 'source_column':column,
+            'source_identity':{'terminal_field_identity_resolved':True,'placeholder_status':placeholder},
+            'origin':{'relation_id':'r','usage_id':'u','terminal_semantic_role':terminal,'terminal_classification_status':'confirmed'},
+            'resolution_status':status,'source_contribution_role':role,
+            'branch':{'source_branch_scope_id':'scope','source_branch':branch}}
+
+
+def test_seven_column_projection_preserves_value_and_conditions():
+    from aisl_s2t.presentation import report_rows
+    a=attr();a['origins']=[external_origin(a)]
+    a['processing']['scopes']=[{'sql_select_scope_id':'scope','where_predicate':'active=1','group_by_clause':'x'}]
+    a['processing']['joins']=[{'sql_join_edge_id':'j','scope_id':'scope','join_type':'left','right_relation_name':'ref','predicate':'x=ref.id'}]
+    t=response([a],0,1);t['table']['name']='dm.target';r=list(report_rows(build_s2t(t,[a])))
+    assert len(r)==1 and r[0][:6]==('dm','target','a','replica','source','x')
+    for value in ('CAST(x AS BIGINT) AS a','BRANCH: branch_1','WHERE: active=1','GROUP BY: x','JOIN left ref x=ref.id'):
+        assert value in r[0][6]
+
+
+@pytest.mark.parametrize('changes', [dict(role='conditional_predicate'),dict(role=None),dict(terminal='internal_intermediate'),dict(status='ambiguous')])
+def test_unconfirmed_sources_do_not_become_replica_fields(changes):
+    from aisl_s2t.presentation import report_rows
+    a=attr();a['origins']=[external_origin(a,**changes)]
+    row,=report_rows(build_s2t(response([a],0,1),[a]))
+    assert row[3:6]==('','','') and 'UNCONFIRMED SOURCE' in row[6] and 'source.x' in row[6]
+    if changes.get('role')=='conditional_predicate': assert 'not a value source' in row[6]
+
+
+def test_partial_schema_retains_known_table_and_field():
+    from aisl_s2t.presentation import report_rows
+    a=attr();a['origins']=[external_origin(a,placeholder='partial',relation='${schema}.source',status='partial')]
+    row,=report_rows(build_s2t(response([a],0,1),[a]))
+    assert row[3:6]==('','source','x') and 'SCHEMA UNRESOLVED: ${schema}.source.x' in row[6]
+
+
+def test_exact_seed_usage_link_and_multiple_branches():
+    from aisl_s2t.presentation import report_rows
+    a=attr();origin=external_origin(a);a['origins']=[origin,{**origin,'origin_id':'o2','branch':{**origin['branch'],'source_branch':'branch_2'}}]
+    a['local_lineage']=[{'seed_id':'s','terminal_column_usage_id':'u','terminal_relation_id':'r','terminal_relation_name':'${schema}.source','terminal_column':'x','lineage_status':'confirmed','transformation_path':[{'expression':'COALESCE(x,0)'}]},
+                        {'seed_id':'different','terminal_column_usage_id':'other','terminal_relation_id':'r','terminal_relation_name':'intermediate','terminal_column':'x','lineage_status':'partial'}]
+    rows=list(report_rows(build_s2t(response([a],0,1),[a])));assert len(rows)==3
+    confirmed=[r for r in rows if r[3]];assert len(confirmed)==2
+    assert all('COALESCE(x,0)' in r[6] for r in confirmed)
+    assert any('branch_1' in r[6] for r in confirmed) and any('branch_2' in r[6] for r in confirmed)
+    assert any(not r[3] and 'intermediate.x' in r[6] for r in rows)
 
 
 def test_parameter_and_expression_without_source():
@@ -127,13 +169,6 @@ def test_csv_formula_escape():
     from aisl_s2t.presentation import safe_csv_cell
     assert safe_csv_cell('=SUM(1,2)')=="'=SUM(1,2)" and safe_csv_cell('  @X')=="'  @X" and safe_csv_cell('normal')=='normal'
 
-
-def test_xlsx_projection(api):
-    openpyxl=pytest.importorskip('openpyxl')
-    from io import BytesIO
-    from aisl_s2t.presentation import render_projection, S2T_COLUMNS
-    t,a=load_table(RestReader(api[0],'sys','rev'),'t');a[0]['processing']['projections'][0]['expression']='=unsafe_literal';report=build_s2t(t,a)
-    content,audit=render_projection(report,'xlsx');wb=openpyxl.load_workbook(BytesIO(content));assert wb.sheetnames==['S2T','Row audit','Info'];assert tuple(c.value for c in wb['S2T'][1])==S2T_COLUMNS;assert wb['S2T'].max_row==len(audit)+2 and wb['Row audit'].max_row==len(audit)+1;assert wb['S2T']['P3'].value=='=unsafe_literal' and wb['S2T']['P3'].data_type=='s'
 
 
 def test_branch_driver_scope():
@@ -202,22 +237,17 @@ def test_conflicting_workflow_pool_identity(collection,id_key):
     with pytest.raises(RevisionSourceError,match='conflicting processing fact'):build_s2t(t,[a])
 
 
-def test_empty_table_presentation_exposes_gap_without_fake_attribute(tmp_path):
+def test_empty_table_presentation_exposes_gap_without_fake_attribute(tmp_path,api,capsys):
     import csv, io
-    from aisl_s2t.presentation import render_projection
-    t=response([],0,20)
-    t['gaps']=[{'gap_id':'g','gap_kind':'output_contract_incomplete','impact':'target_column_set_unresolved'}]
-    report=build_s2t(t,[])
-    source=tmp_path/'report.json';source.write_text(json.dumps(report))
+    from aisl_s2t.presentation import S2T_COLUMNS
+    url,_,_,mutate=api
+    def empty(x):
+        t=response([],0,20)
+        t['gaps']=[{'gap_id':'g','gap_kind':'output_contract_incomplete','impact':'target_column_set_unresolved'}]
+        return t
+    mutate[0]=empty
     out=tmp_path/'out.csv'
-    assert main(['render','--input',str(source),'--format','csv','--output',str(out)])==0
-    assert len(list(csv.reader(io.StringIO(out.read_text()))))==2
-    side=json.loads((tmp_path/'out.csv.audit.json').read_text())
-    assert side['rows']==[] and side['table']['published_attribute_count']==0
-    assert side['table']['gaps']==t['gaps']
-    md,audit=render_projection(report,'markdown')
-    assert audit==[] and 'No published attributes' in md and 'output_contract_incomplete (g)' in md
-    openpyxl=pytest.importorskip('openpyxl')
-    content,audit=render_projection(report,'xlsx');wb=openpyxl.load_workbook(io.BytesIO(content))
-    assert audit==[] and wb['S2T'].max_row==2 and wb.active.title=='Info'
-    assert 'output_contract_incomplete (g)' in str(list(wb['Info'].values))
+    assert main(['build','--base-url',url,'--system-id','sys','--revision-id','rev','--table-id','t','--output',str(out)])==0
+    assert list(csv.reader(io.StringIO(out.read_text())))==[list(S2T_COLUMNS)]
+    assert 'No published attributes' in capsys.readouterr().err
+    assert list(tmp_path.iterdir())==[out]
