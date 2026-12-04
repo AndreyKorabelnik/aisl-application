@@ -1,4 +1,4 @@
-# aisl-s2t 0.1.0a11 — pinned REST consumer
+# aisl-s2t 0.1.0a12 — pinned REST consumer
 
 External deterministic application; no SDK, Framework imports, database, SQL parser,
 LLM, source checkout or Knowledge Base writes. It consumes only published Datamart Processing
@@ -34,7 +34,13 @@ Local evidence is associated through exact published seed and field identities, 
 propagated fields without a separate terminal usage. Conditional values and proven CASE/IF projection predicates are value
 dependencies; row-set filter and JOIN predicates alone are not replica endpoints. JOINs follow the observed value path and
 row-set constraints, not unrelated outer enrichments.
-Identical rows are deduplicated; differing branches/calculations remain separate.
+Exactly one row per combination of the first six columns. Multiple distinct
+calculations for that key share one numbered evidence list; each alternative
+references its original ordered fragments (not an executable SQL sequence).
+Identical calculations and repeated evidence text are deduplicated. Branches,
+conditions, statuses and gaps retain their variant membership. A single
+calculation is unchanged. Grouping blank replica cells does not establish a
+common physical source: unresolved candidate names remain in the alternatives.
 Empty published tables produce a header-only CSV and a warning on stderr (no fake attribute).
 Table-level warnings and revision identity are printed to stderr, not additional files.
 Spreadsheet-formula prefixes are escaped in CSV. Full evidence remains accessible through
