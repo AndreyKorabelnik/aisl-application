@@ -4,15 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aisl-s2t"
-version = "0.1.0a8"
+version = "0.1.0a9"
 description = "Deterministic consumer-owned S2T builder over pinned AISL evidence"
 requires-python = ">=3.10"
-dependencies = [
-  "aisl-sdk>=0.3.8,<0.4",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
+excel = ["openpyxl>=3.1,<4"]
 
 [project.scripts]
 aisl-s2t = "aisl_s2t.cli:main"
