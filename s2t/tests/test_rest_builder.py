@@ -5,7 +5,7 @@ from threading import Thread
 from urllib.parse import urlsplit, parse_qs
 import pytest
 from aisl_s2t.builder import build_s2t, canonical
-from aisl_s2t.revision_source import RestReader, RevisionSourceError, PROCESSING_IDS, BATCH_PROCESSING_IDS, load_table
+from aisl_s2t.revision_source import RestReader, RevisionSourceError, PROCESSING_IDS, BATCH_PROCESSING_IDS, LINEAGE_IDS, load_attribute, load_table
 from aisl_s2t.cli import main
 
 
@@ -16,23 +16,38 @@ def processing():
 def attr(aid='a', table='t'):
     proc=processing()
     proc['projections']=[{'sql_projection_id':'p','expression':'NULL AS a','expression_kind':'literal_or_constant','source_column_usage_ids':[],'resolution_status':'resolved'}]
+    proc['unbound_placeholders']=[{'sql_semantic_placeholder_id':'placeholder','placeholder':'fragment'}]
     proc['gap_source_spans']=[{'span_id':'span','file':'a.sql','line_start':1,'line_end':1,'text':'raw code body','text_sha256':'test'}]
-    origin={'origin_id':'o1','seed_id':'s','root_projection_id':'p','origin':None,'source_relation_name':None,'source_column':None,'resolution_status':'unresolved','source_identity':{'gap_kind':'ultimate_source_unresolved'}}
+    origin={'origin_id':'o1','origin_ordinal':0,'seed_id':'s','root_projection_id':'p','origin':None,'source_relation_name':None,'source_column':None,'resolution_status':'unresolved','source_identity':{'gap_kind':'ultimate_source_unresolved'}}
     return {'attribute':{'attribute_id':aid,'table_id':table,'repo_id':'repo','name':aid}, 'origins':[origin],
             'direct_lineage':[],'physical_lineage':[],'continued_lineage':[],'local_lineage':[], 'gaps':[], 'scoped_gaps':[],
-            'gap_code_links':[{'link_id':'link','span_id':'span','owner_id':'o1'}], 'projections':proc['projections'], 'materializations':[],
+            'gap_code_links':[{'link_id':'link','span_id':'span','owner_id':'o1'}], 'materializations':[],
             'missing_projection_ids':[], 'missing_materialization_ids':[], 'evidence_refs':[], 'processing':proc}
 
 
 def response(attrs, offset, limit):
-    batch=copy.deepcopy(attrs[offset:offset+limit]);seen={k:{} for k in BATCH_PROCESSING_IDS}
-    for a in batch:
-        a['processing_refs']={}
-        for k,rows in {**a.pop('processing'), 'gap_code_links':a.pop('gap_code_links')}.items():
-            a['processing_refs'][k]=[r[BATCH_PROCESSING_IDS[k]] for r in rows]
-            for r in rows:
-                key=r[BATCH_PROCESSING_IDS[k]]; assert key not in seen[k] or seen[k][key]==r;seen[k][key]=r
-    return {'schema_version':'knowledge_api/v1','system_id':'sys','revision_id':'rev','table':{'table_id':'t','repo_id':'repo','name':'T'},'workflow_context':{'links':[],'workflows':[]},'attribute_count':len(attrs),'attribute_page':{'items':batch,'processing':{k:list(v.values()) for k,v in seen.items()},'page':{'offset':offset,'limit':limit,'total':len(attrs),'returned':len(batch)}}}
+    batch=copy.deepcopy([a['attribute'] for a in attrs[offset:offset+limit]])
+    return {'schema_version':'knowledge_api/v1','system_id':'sys','revision_id':'rev','table':{'table_id':'t','repo_id':'repo','name':'T'},'workflow_context':{'links':[]},'attribute_count':len(attrs),'attributes':batch,'attribute_page':{'offset':offset,'limit':limit,'total':len(attrs),'returned':len(batch)}}
+
+
+
+def attribute_response(a,offset,limit):
+    a=copy.deepcopy(a)
+    groups=[]
+    for kind,id_field in LINEAGE_IDS.items():
+        for row in a.pop(kind):
+            observation={'id':row.pop(id_field),'ordinal':row.pop('origin_ordinal',None)}
+            groups.append({'kind':kind,'observations':[observation],'facts':row,'detail_refs':{}})
+    selected=groups[offset:offset+limit]; end=offset+len(selected)
+    context=a.pop('processing'); spans=context.pop('gap_source_spans')
+    links=a.pop('gap_code_links')
+    page={**a,'schema_version':'knowledge_api/v1','system_id':'sys','revision_id':'rev','workflow_context':{'links':[]},
+            'lineage':selected,'shared_details':{},'sql_context':context,'code':{'links':links,'spans':spans},'context_included':offset==0,
+            'lineage_page':{'offset':offset,'limit':limit,'total':len(groups),'returned':len(selected),'has_more':end<len(groups),'next_offset':end if end<len(groups) else None}}
+    if offset:
+        for k in ('sql_context','code','materializations','scoped_gaps','gaps','missing_projection_ids','missing_materialization_ids','evidence_refs','workflow_context'):
+            page[k]=None
+    return page
 
 
 @pytest.fixture
@@ -41,9 +56,22 @@ def api():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path);u=urlsplit(self.path);q=parse_qs(u.query)
-            assert u.path=='/api/knowledge/v1/systems/sys/datamart-processing/tables/t' and q['revision_id']==['rev']
-            payload=mutate[0](response(attrs,int(q['attribute_offset'][0]),int(q['attribute_limit'][0])))
+            assert q['revision_id']==['rev'] and q['system_id']==['sys']
+            if u.path.endswith('/tables/t'):
+                payload=response(attrs,int(q['attribute_offset'][0]),int(q['attribute_limit'][0]))
+            else:
+                assert 'view' not in q and '/attributes/' in u.path
+                a=next(x for x in attrs if x['attribute']['attribute_id']==u.path.rsplit('/',1)[1])
+                payload=attribute_response(a,int(q['lineage_offset'][0]),int(q['lineage_limit'][0]))
+            payload=mutate[0](payload)
             raw=json.dumps(payload).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(raw)
+        def do_POST(self):
+            requests.append(self.path);u=urlsplit(self.path);q=parse_qs(u.query)
+            assert q['revision_id']==['rev'] and q['system_id']==['sys'] and u.path.endswith('/attributes/query')
+            body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            items=[mutate[0](attribute_response(next(x for x in attrs if x['attribute']['attribute_id']==aid),0,body['lineage_limit'])) for aid in body['attribute_ids']]
+            raw=json.dumps({'schema_version':'knowledge_api/v1','system_id':'sys','revision_id':'rev','items':items}).encode()
+            self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(raw)
         def log_message(self,*args):pass
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler);thread=Thread(target=server.serve_forever,daemon=True);thread.start()
     try:yield f'http://127.0.0.1:{server.server_port}',requests,attrs,mutate
@@ -52,28 +80,32 @@ def api():
 
 def test_http_pagination_and_selection(api):
     url,requests,attrs,_=api;r=RestReader(url,'sys','rev');t,a=load_table(r,'t',['b'],page_size=1)
-    assert a==[attrs[1]] and len(requests)==3 and r.requests==3 and r.response_bytes>0
+    assert a==[attrs[1]] and len(requests)==4 and r.requests==4 and r.response_bytes>0
     assert build_s2t(t,a)['selected_attribute_count']==1
 
 
-@pytest.mark.parametrize('bad', ['revision','table','owner','missing_ref','duplicate_ref','duplicate_id','wrong_offset','bad_total','empty_page','changed_workflow','missing_gap_ref','duplicate_gap_ref','duplicate_gap_representation'])
+@pytest.mark.parametrize('bad', ['revision','table','owner','duplicate_id','wrong_offset','bad_total','empty_page','changed_workflow','embedded_processing','embedded_workflow','attribute_pin','attribute_identity','duplicate_fact','missing_fact_identity','missing_collection'])
 def test_fail_closed(api,bad):
     url,_,_,mutate=api
     def corrupt(x):
-        b=x['attribute_page'];p=b['page'];a=b['items'][0]
-        if bad=='revision':x['revision_id']='wrong'
-        elif bad=='table':x['table']['table_id']='wrong'
-        elif bad=='owner':a['attribute']['table_id']='wrong'
-        elif bad=='missing_ref':a['processing_refs']['projections']=['missing']
-        elif bad=='duplicate_ref':a['processing_refs']['projections']=['p','p']
-        elif bad=='missing_gap_ref':a['processing_refs']['gap_code_links']=['missing']
-        elif bad=='duplicate_gap_ref':a['processing_refs']['gap_code_links']=['link','link']
-        elif bad=='duplicate_gap_representation':a['gap_code_links']=[]
-        elif bad=='duplicate_id':a['attribute']['attribute_id']='a'
-        elif bad=='wrong_offset':p['offset']+=1
-        elif bad=='bad_total':p['total']+=1
-        elif bad=='empty_page':b['items']=[];p['returned']=0
-        elif bad=='changed_workflow' and p['offset']:x['workflow_context']['links']=['new']
+        if 'attribute_page' in x:
+            p=x['attribute_page'];a=x['attributes'][0]
+            if bad=='revision':x['revision_id']='wrong'
+            elif bad=='table':x['table']['table_id']='wrong'
+            elif bad=='owner':a['table_id']='wrong'
+            elif bad=='duplicate_id':a['attribute_id']='a'
+            elif bad=='wrong_offset':p['offset']+=1
+            elif bad=='bad_total':p['total']+=1
+            elif bad=='empty_page':x['attributes']=[];p['returned']=0
+            elif bad=='changed_workflow' and p['offset']:x['workflow_context']['links']=['new']
+            elif bad=='embedded_processing':x['processing']={}
+            elif bad=='embedded_workflow':x['workflow_context']['workflows']=[]
+        else:
+            if bad=='attribute_pin':x['revision_id']='wrong'
+            elif bad=='attribute_identity':x['attribute']['name']='wrong'
+            elif bad=='duplicate_fact':x['sql_context']['projections']*=2
+            elif bad=='missing_fact_identity':x['sql_context']['projections'][0].pop('sql_projection_id')
+            elif bad=='missing_collection':x['sql_context'].pop('unbound_placeholders')
         return x
     mutate[0]=corrupt
     with pytest.raises(RevisionSourceError):load_table(RestReader(url,'sys','rev'),'t',page_size=1)
@@ -191,8 +223,8 @@ def test_shared_gap_link_round_trip(api):
 def test_conflicting_gap_identity_across_pages(api):
     url,_,_,mutate=api
     def corrupt(x):
-        if x['attribute_page']['page']['offset']:
-            x['attribute_page']['processing']['gap_code_links'][0]['owner_id']='other'
+        if 'attribute' in x and x['attribute']['attribute_id']=='b':
+            x['code']['links'][0]['owner_id']='other'
         return x
     mutate[0]=corrupt
     with pytest.raises(RevisionSourceError,match='conflicting processing identity'):
@@ -210,32 +242,14 @@ def test_terminal_usage_role_not_value_contribution(matches):
     assert m['resolution_status']=='confirmed'
 
 
-def test_workflow_file_and_parameter_pool_round_trip():
+def test_table_formation_and_workflow_references_are_not_pooled_as_attribute_facts():
     a=attr();p={'sql_placeholder_binding_resolution_id':'p1','resolved_value':'v'}
-    q={'sql_placeholder_binding_resolution_id':'p2','resolved_value':'other'}
-    f={'file_context_id':'f1','file':'a.sql','parameters':[p,q]}
-    g={'file_context_id':'f2','file':'b.sql','parameters':[q,p]}
-    a['processing']['file_contexts']=[f];a['processing']['parameters']=[p]
-    t=response([a],0,1);t['processing']={'file_contexts':[f],'parameters':[q]}
-    t['workflow_context']['workflows']=[{'sql_context':{'file_contexts':[g,f,g],'parameters':[p,q]}},{'sql_context':None}]
+    a['processing']['parameters']=[p]
+    t=response([a],0,1);t['formation']={'parameters':[{'sql_placeholder_binding_resolution_id':'p2','resolved_value':'other'}]}
+    t['workflow_context']['links']=[{'candidate_workflow_ids':['wf']}]
     original=copy.deepcopy((t,a));r=build_s2t(t,[a]);assert (t,a)==original
-    assert len(r['processing']['file_contexts'])==2 and len(r['processing']['parameters'])==2
-    pc={x['sql_placeholder_binding_resolution_id']:x for x in r['processing']['parameters']}
-    fc={x['file_context_id']:{**{k:v for k,v in x.items() if k!='parameters_refs'},'parameters':[pc[i] for i in x['parameters_refs']]} for x in r['processing']['file_contexts']}
-    def expand(c):
-        return {**{k:v for k,v in c.items() if k not in ('file_contexts_refs','parameters_refs')},
-                'file_contexts':[fc[i] for i in c['file_contexts_refs']], 'parameters':[pc[i] for i in c['parameters_refs']]}
-    assert expand(r['table_context']['processing'])==t['processing']
-    assert expand(r['table_context']['workflow_context']['workflows'][0]['sql_context'])==t['workflow_context']['workflows'][0]['sql_context']
-    assert r['table_context']['workflow_context']['workflows'][1]=={'sql_context':None}
-    assert fc['f1']==f and r['attributes'][0]['facts']['processing_refs']['file_contexts']==['f1']
-
-
-@pytest.mark.parametrize('collection,id_key', [('file_contexts','file_context_id'),('parameters','sql_placeholder_binding_resolution_id')])
-def test_conflicting_workflow_pool_identity(collection,id_key):
-    a=attr();a['processing'][collection]=[{id_key:'same','observed':'one'}]
-    t=response([a],0,1);t['workflow_context']['workflows']=[{'sql_context':{collection:[{id_key:'same','observed':'other'}]}}]
-    with pytest.raises(RevisionSourceError,match='conflicting processing fact'):build_s2t(t,[a])
+    assert r['processing']['parameters']==[p]
+    assert r['table_context']['formation']==t['formation'] and r['table_context']['workflow_context']==t['workflow_context']
 
 
 def test_empty_table_presentation_exposes_gap_without_fake_attribute(tmp_path,api,capsys):
@@ -315,3 +329,27 @@ def test_group_rows_retains_distinct_ordered_variants_and_unknowns():
     assert 'UNCONFIRMED SOURCE: s.a' in result[0][6] and 'CONSTANT' in result[0][6]
     assert result[1][6]=='SCHEMA UNRESOLVED: s.x'
     assert [tuple(r) for r in list(csv.reader(io.StringIO(render_csv(result))))[1:]]==result
+
+
+def test_attribute_multi_page_and_shared_details(api):
+    url,requests,attrs,mutate=api
+    a=attrs[0]; a['origins'].append({**a['origins'][0],'origin_id':'o2','origin_ordinal':1})
+    def share(x):
+        if 'lineage' in x:
+            for g in x['lineage']:
+                x['shared_details']['1']=g['facts'].pop('source_identity')
+                g['detail_refs']['source_identity']='1'
+        return x
+    mutate[0]=share
+    assert load_attribute(RestReader(url,'sys','rev'),a['attribute'],lineage_limit=1)==a
+    assert len(requests)==2
+    for bad in ('missing_ref','wrong_total','duplicate','wrong_next'):
+        def corrupt(x):
+            x=share(x)
+            if bad=='missing_ref':x['shared_details'].clear()
+            elif bad=='wrong_total' and x['lineage_page']['offset']:x['lineage_page']['total']+=1
+            elif bad=='duplicate' and x['lineage_page']['offset']:x['lineage'][0]['observations'][0]['id']='o1'
+            elif bad=='wrong_next':x['lineage_page']['next_offset']=100
+            return x
+        mutate[0]=corrupt
+        with pytest.raises(RevisionSourceError):load_attribute(RestReader(url,'sys','rev'),a['attribute'],lineage_limit=1)
