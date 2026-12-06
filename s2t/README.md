@@ -1,8 +1,8 @@
-# aisl-s2t 0.1.0a12 — pinned REST consumer
+# aisl-s2t 0.1.0a13 — pinned REST consumer
 
 External deterministic application; no SDK, Framework imports, database, SQL parser,
 LLM, source checkout or Knowledge Base writes. It consumes only published Datamart Processing
-Table pages for an explicitly selected system/revision/table. No revision auto-selection.
+Table attribute catalogue pages, bounded Attribute batch first pages and individual Attribute lineage continuations (one contract, no view selectors) for an explicitly selected system/revision/table. No revision auto-selection. Only requested attributes receive detail reads; no legacy embedded Table batch or full Workflow is required. Batch reads at most 20 attributes and 50 groups each; individual continuations read up to 500 groups. Full attribute context occurs only on the first page.
 
 ```bash
 python -m pip install .

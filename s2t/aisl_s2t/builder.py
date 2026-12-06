@@ -155,47 +155,6 @@ def branch_drivers(attributes, *, complete_table):
     return result
 
 
-def _pool_workflow_sql_context(table_context, shared):
-    """Store exact file contexts and parameters once in the existing report pool.
-
-    This is presentation only: retain ordered occurrences at each original owner.
-    No name matching, parameter evaluation, or merging of distinct identities.
-    """
-    def pool(owner, collection):
-        if collection not in owner:
-            return owner
-        ref_key = collection + '_refs'
-        require(ref_key not in owner, 'duplicate context reference representation: ' + collection)
-        rows = owner[collection]
-        require(isinstance(rows, list), 'expected context list: ' + collection)
-        refs = []
-        for row in rows:
-            key = row.get(BATCH_PROCESSING_IDS[collection])
-            require(isinstance(key, str) and key, 'missing context identity: ' + collection)
-            require(key not in shared[collection] or shared[collection][key] == row,
-                    'conflicting processing fact: ' + collection)
-            shared[collection][key] = row
-            refs.append(key)
-        return {**{k:v for k,v in owner.items() if k != collection}, ref_key:refs}
-
-    def sql_context(context):
-        return pool(pool(context, 'file_contexts'), 'parameters')
-
-    result = dict(table_context)
-    if 'processing' in result:
-        result['processing'] = sql_context(result['processing'])
-    workflow = result.get('workflow_context')
-    if workflow is not None:
-        result['workflow_context'] = {**workflow, 'workflows':[
-            {**w, 'sql_context':sql_context(w['sql_context'])} if w.get('sql_context') is not None else w
-            for w in workflow['workflows']]}
-    # All full file-context identities have now been checked. Normalize their
-    # nested parameters only once, without mutating input facts.
-    for key, row in shared['file_contexts'].items():
-        shared['file_contexts'][key] = pool(row, 'parameters')
-    return result
-
-
 def build_s2t(table, attributes, *, depth='terminal'):
     require(depth in ('direct','terminal'), 'unsupported depth')
     out = []
@@ -212,7 +171,7 @@ def build_s2t(table, attributes, *, depth='terminal'):
         else:
             observations = [_edge(row,'direct_lineage') for row in a['direct_lineage']]
             observations.extend(_projection_inputs(a, projections))
-        facts = {k:v for k,v in a.items() if k not in ('attribute','enrichment','workflow_context','processing','gap_code_links')}
+        facts = {k:v for k,v in a.items() if k not in ('attribute','workflow_context','processing','gap_code_links')}
         refs = {}
         for k, rows in {**a['processing'], 'gap_code_links':a['gap_code_links']}.items():
             refs[k] = []
@@ -225,8 +184,7 @@ def build_s2t(table, attributes, *, depth='terminal'):
         out.append({'target':a['attribute'], 'mappings':_group(observations),
                     'source_status':'observations_available' if observations else 'no_observation_at_requested_depth',
                     'facts':facts})
-    table_context = _pool_workflow_sql_context(
-        {k:v for k,v in table.items() if k not in ('schema_version','system_id','revision_id','table','enrichment','attribute_page')}, shared)
+    table_context = {k:v for k,v in table.items() if k not in ('schema_version','system_id','revision_id','table','attribute_page','attributes')}
     return without_code({'schema_version':'aisl-s2t/v3','system_id':table['system_id'], 'revision_id':table['revision_id'],
                          'depth':depth,'target_table':table['table'],
                          'table_context':table_context,
